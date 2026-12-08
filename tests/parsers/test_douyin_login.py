@@ -306,3 +306,47 @@ def test_parser_exposes_login_flow(make_parser):
     parser = make_parser(DouyinParser)
     assert callable(parser.login_flow)
     assert parser.login.credential_file.name == "douyin_credential.json"
+
+# ---------------- login proxy resolution ----------------
+
+
+def _cfg_with_proxy(*, use_proxy, proxy):
+    return SimpleNamespace(
+        parser=SimpleNamespace(douyin=SimpleNamespace(use_proxy=use_proxy)),
+        network=SimpleNamespace(proxy=proxy),
+    )
+
+
+def test_login_proxy_used_when_enabled():
+    assert dy_login.DouyinLogin._resolve_proxy(
+        _cfg_with_proxy(use_proxy=True, proxy="http://127.0.0.1:7890")
+    ) == "http://127.0.0.1:7890"
+
+
+def test_login_proxy_none_when_disabled():
+    assert (
+        dy_login.DouyinLogin._resolve_proxy(
+            _cfg_with_proxy(use_proxy=False, proxy="http://127.0.0.1:7890")
+        )
+        is None
+    )
+
+
+def test_login_proxy_none_when_blank():
+    assert (
+        dy_login.DouyinLogin._resolve_proxy(
+            _cfg_with_proxy(use_proxy=True, proxy="   ")
+        )
+        is None
+    )
+
+
+def test_login_proxy_trims_whitespace():
+    assert dy_login.DouyinLogin._resolve_proxy(
+        _cfg_with_proxy(use_proxy=True, proxy="  http://10.0.0.1:8080  ")
+    ) == "http://10.0.0.1:8080"
+
+
+def test_login_proxy_none_on_missing_config():
+    assert dy_login.DouyinLogin._resolve_proxy(SimpleNamespace()) is None
+
