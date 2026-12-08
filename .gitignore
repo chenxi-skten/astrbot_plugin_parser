@@ -1,2 +1,6 @@
 __pycache__/
 .pytest_cache/
+
+# 登录凭证与 cookie 数据（含敏感信息，禁止提交）
+data/
+cookies/
