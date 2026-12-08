@@ -119,6 +119,31 @@ class DouyinLogin:
     def __init__(self, config: PluginConfig):
         self.credential_file = config.data_dir / "cookies" / "douyin_credential.json"
         self._login_lock = asyncio.Lock()
+        self.proxy = self._resolve_proxy(config)
+
+    @staticmethod
+    def _resolve_proxy(config: PluginConfig) -> str | None:
+        """Resolve the proxy used by the login browser.
+
+        Douyin gates login by client region, so the browser must leave through
+        the same exit as the parser. Without this the browser falls back to the
+        host's direct route, which can land on an overseas node and make the
+        login fail or report an unexpected IP.
+
+        Args:
+            config: Plugin configuration holding network and parser settings.
+
+        Returns:
+            The proxy URL, or None to connect directly.
+        """
+        try:
+            use_proxy = config.parser.douyin.use_proxy
+        except (AttributeError, KeyError):
+            return None
+        if not use_proxy:
+            return None
+        proxy = getattr(getattr(config, "network", None), "proxy", "") or ""
+        return proxy.strip() or None
 
     async def run(self) -> AsyncGenerator[LoginEvent, None]:
         """Run the QR login flow and persist cookies on success.
@@ -145,6 +170,33 @@ class DouyinLogin:
             json.dumps(cleaned, ensure_ascii=False), encoding="utf-8"
         )
 
+    async def _log_egress(self, page) -> None:
+        """Log the browser's real egress IP and region.
+
+        Douyin gates login by client region, so a mismatch between the
+        configured proxy and the actual route is the first thing to check when
+        login fails. Failures here are ignored: this is diagnostics only.
+
+        Args:
+            page: The Playwright page used for the login flow.
+        """
+        try:
+            response = await page.context.request.get(
+                "https://api.ip.sb/geoip", timeout=10000
+            )
+            if not response.ok:
+                return
+            data = await response.json()
+            logger.info(
+                "抖音登录出口 IP: %s (%s %s, %s)",
+                data.get("ip"),
+                data.get("country"),
+                data.get("city") or "",
+                data.get("asn_organization") or "",
+            )
+        except Exception:  # noqa: BLE001 - 诊断失败不影响登录
+            logger.debug("抖音登录出口 IP 探测失败", exc_info=True)
+
     async def _login_with_playwright(self) -> AsyncGenerator[LoginEvent, None]:
         """Open douyin.com headlessly, surface the QR code, and poll cookies.
 
@@ -158,21 +210,32 @@ class DouyinLogin:
         browser = None
         try:
             pw_instance = await async_playwright().start()
-            browser = await pw_instance.chromium.launch(headless=True)
+            launch_args: dict[str, object] = {"headless": True}
+            if self.proxy:
+                launch_args["proxy"] = {"server": self.proxy}
+                logger.info("抖音登录浏览器使用代理: %s", self.proxy)
+            else:
+                logger.info("抖音登录浏览器未配置代理, 将直连")
+            browser = await pw_instance.chromium.launch(**launch_args)
             context = await browser.new_context(
                 user_agent=LOGIN_USER_AGENT,
                 viewport={"width": 1280, "height": 900},
                 locale="zh-CN",
             )
             page = await context.new_page()
-            await page.goto(LOGIN_PAGE_URL, wait_until="domcontentloaded")
+            await page.goto(
+                LOGIN_PAGE_URL, wait_until="domcontentloaded", timeout=45000
+            )
 
             login_button = page.locator(LOGIN_BUTTON_SELECTOR).first
             await login_button.click(timeout=15000)
 
             qr_image = page.locator(QR_SELECTOR).first
             qr_png: bytes | None = None
-            for _ in range(15):
+            # Douyin renders the QR client-side after the login modal opens, so
+            # poll longer than the old fixed 15s: a slow first load through a
+            # proxy routinely needs more than that.
+            for _ in range(30):
                 try:
                     src = await qr_image.get_attribute("src", timeout=2000)
                 except Exception:  # noqa: BLE001 - 二维码尚未渲染
@@ -190,6 +253,7 @@ class DouyinLogin:
                 yield LoginEvent(LoginStatus.FAILED)
                 return
 
+            await self._log_egress(page)
             yield LoginEvent(LoginStatus.QR_READY, qr_code=qr_png)
 
             scanned_reported = False
