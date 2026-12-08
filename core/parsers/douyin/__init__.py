@@ -1,3 +1,4 @@
+import json
 import re
 from dataclasses import dataclass
 from random import choice
@@ -23,6 +24,7 @@ from ...models import (
 )
 from ...utils.cookie import CookieJar
 from ..base import BaseParser, ParseException, Platform, handle
+from .login import DouyinLogin, check_credential_valid
 from .search import DouyinSearchClient
 
 if TYPE_CHECKING:
@@ -53,6 +55,10 @@ class DouyinParser(BaseParser):
         self.android_headers = ANDROID_HEADER.copy()
         self.mycfg = config.parser.douyin
         self.cookiejar = CookieJar(config, self.mycfg, domain="douyin.com")
+        self.login = DouyinLogin(config)
+        self.login_flow = self.login.run
+        self._login_cookies_ready = False
+        self._login_cookies: dict[str, str] = {}
         self.search_client = DouyinSearchClient(
             lambda: self.session,
             self.cookiejar,
@@ -90,10 +96,70 @@ class DouyinParser(BaseParser):
 
     def _set_cookies(self, cookies_str: str = ""):
         """设置cookie到请求头"""
-        cookies_str = cookies_str or self.cookiejar.cookies_str
+        cookies_str = self._merged_cookies_str(cookies_str)
         if cookies_str:
             self.ios_headers["Cookie"] = cookies_str
             self.android_headers["Cookie"] = cookies_str
+
+    def _merged_cookies_str(self, base: str = "") -> str:
+        """合并配置 Cookie 与登录凭证，登录凭证优先
+
+        Args:
+            base: 基础 Cookie 头，缺省时使用 CookieJar 的当前值。
+
+        Returns:
+            去重后的 Cookie 头字符串，空值项被丢弃。
+        """
+        cookies: dict[str, str] = {}
+        for fragment in (base or self.cookiejar.cookies_str).split(";"):
+            name, separator, value = fragment.partition("=")
+            name = name.strip()
+            if separator and name and value.strip():
+                cookies[name] = value.strip()
+        cookies.update(self._login_cookies)
+        return "; ".join(f"{name}={value}" for name, value in cookies.items())
+
+    def _read_login_cookies(self) -> dict[str, str]:
+        """读取扫码登录保存的凭证，返回 Cookie 键值对"""
+        credential_file = self.login.credential_file
+        if not credential_file.exists():
+            return {}
+        try:
+            cookies = json.loads(credential_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            logger.warning(f"抖音凭证文件读取失败: {credential_file}")
+            return {}
+        if not isinstance(cookies, dict):
+            return {}
+        return {
+            str(name): str(value) for name, value in cookies.items() if value
+        }
+
+    async def _apply_login_cookies(self) -> None:
+        """优先使用扫码登录保存的 Cookie，失效则回退到未登录状态
+
+        Cookie 优先级：登录保存的凭证 > 配置里手填的 cookies；
+        手填配置不会被覆盖，登录凭证只在本进程内存中生效。
+        """
+        if self._login_cookies_ready:
+            return
+        self._login_cookies_ready = True
+
+        cookies = self._read_login_cookies()
+        if not cookies:
+            return
+        cookies_str = "; ".join(f"{name}={value}" for name, value in cookies.items())
+        if not await check_credential_valid(self.session, cookies_str):
+            logger.warning("抖音 cookie 失效，请发送 解析登录 抖音")
+            return
+        self._login_cookies = cookies
+        self.cookiejar.cookies_str = self._merged_cookies_str()
+        self._set_cookies()
+
+    async def parse(self, keyword: str, searched: re.Match[str]) -> "ParseResult":
+        """应用登录 Cookie 后按既有规则解析"""
+        await self._apply_login_cookies()
+        return await super().parse(keyword, searched)
 
     def _sync_headers_for_url(self, url: str) -> dict[str, str]:
         headers = self.ios_headers.copy()
